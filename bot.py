@@ -18,9 +18,6 @@ from pathlib import Path
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent
-SESSION_FILE = BASE_DIR / "session_id.txt"   # 记录当前对话，重启后能接着聊
-OWNER_FILE = BASE_DIR / "owner_chat_id.txt"  # 记录主人的 Telegram ID
-PERSONA_FILE = BASE_DIR / "persona.md"       # 人设/系统提示词（可选）
 
 
 def load_env() -> None:
@@ -37,6 +34,14 @@ def load_env() -> None:
 
 load_env()
 
+# 数据目录：对话进度、认主记录都放这里。
+# 在 Zeabur 上把持久硬盘挂到 /data（Dockerfile 已设 ARISU_DATA_DIR=/data），
+# 这样重启、重新部署、升级镜像都不会丢任何状态。
+DATA_DIR = Path(os.environ.get("ARISU_DATA_DIR", "").strip() or BASE_DIR)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+SESSION_FILE = DATA_DIR / "session_id.txt"   # 当前对话，重启后接着聊
+OWNER_FILE = DATA_DIR / "owner_chat_id.txt"  # 主人的 Telegram ID
+
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 ALLOWED_CHAT_ID = os.environ.get("ALLOWED_CHAT_ID", "").strip()
 CLAUDE_TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT", "600") or "600")
@@ -47,6 +52,42 @@ if not TELEGRAM_TOKEN or "BotFather" in TELEGRAM_TOKEN:
     raise SystemExit("还没有配置 Telegram token：请先照 README.md 第 4 步编辑 .env 文件")
 
 API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+
+
+def load_persona() -> str:
+    """人设：优先用环境变量 PERSONA（Zeabur 网页里直接粘贴），
+    其次用数据盘或仓库里的 persona.md 文件。"""
+    env_persona = os.environ.get("PERSONA", "").strip()
+    if env_persona:
+        return env_persona
+    for path in (DATA_DIR / "persona.md", BASE_DIR / "persona.md"):
+        if path.exists():
+            text = path.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+    return ""
+
+
+def mcp_config_path() -> Path | None:
+    """Ombre-Brain 记忆系统的接入配置。
+
+    设置了环境变量 OMBRE_MCP_URL（可选 OMBRE_MCP_KEY）就自动生成配置；
+    否则退回到仓库里的 .mcp.json 文件（如果有）。
+    """
+    url = os.environ.get("OMBRE_MCP_URL", "").strip()
+    if url:
+        server: dict = {"type": "http", "url": url}
+        key = os.environ.get("OMBRE_MCP_KEY", "").strip()
+        if key:
+            server["headers"] = {"Authorization": f"Bearer {key}"}
+        path = DATA_DIR / "mcp.generated.json"
+        path.write_text(
+            json.dumps({"mcpServers": {"ombre-brain": server}}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return path
+    local = BASE_DIR / ".mcp.json"
+    return local if local.exists() else None
 
 
 # ---------------------------------------------------------------- Telegram --
@@ -90,10 +131,12 @@ def run_claude(text: str, session_id: str | None, chat_id: int | str) -> tuple[i
     ]
     if CLAUDE_MODEL:
         cmd += ["--model", CLAUDE_MODEL]
-    if PERSONA_FILE.exists():
-        persona = PERSONA_FILE.read_text(encoding="utf-8").strip()
-        if persona:
-            cmd += ["--append-system-prompt", persona]
+    persona = load_persona()
+    if persona:
+        cmd += ["--append-system-prompt", persona]
+    mcp_path = mcp_config_path()
+    if mcp_path:
+        cmd += ["--mcp-config", str(mcp_path)]
     if session_id:
         cmd += ["--resume", session_id]
 
@@ -220,6 +263,29 @@ def handle_update(update: dict) -> None:
         stop.set()
 
 
+def start_health_server() -> None:
+    """如果平台注入了 PORT（Zeabur 会），开一个健康检查页面。
+    浏览器打开服务域名看到 online 就说明机器人活着。"""
+    port = os.environ.get("PORT", "").strip()
+    if not port:
+        return
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server 的固定接口名
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write("arisu bot online\n".encode("utf-8"))
+
+        def log_message(self, *args):  # 不刷屏
+            pass
+
+    server = HTTPServer(("0.0.0.0", int(port)), Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"健康检查已开启（端口 {port}）")
+
+
 def main() -> None:
     print("arisu bot 已启动，等待 Telegram 消息……")
     offset = None
@@ -237,8 +303,17 @@ def main() -> None:
             continue
         for update in updates:
             offset = update["update_id"] + 1
-            handle_update(update)
+            try:
+                handle_update(update)
+            except Exception as exc:  # noqa: BLE001 - 单条消息出错不能拖垮整个机器人
+                print(f"处理消息出错：{exc}")
 
 
 if __name__ == "__main__":
-    main()
+    start_health_server()
+    while True:  # 兜底：无论发生什么，机器人都会自己爬起来
+        try:
+            main()
+        except Exception as exc:  # noqa: BLE001
+            print(f"主循环异常，10 秒后自动恢复：{exc}")
+            time.sleep(10)
