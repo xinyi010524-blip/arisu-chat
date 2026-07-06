@@ -40,6 +40,8 @@ load_env()
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 ALLOWED_CHAT_ID = os.environ.get("ALLOWED_CHAT_ID", "").strip()
 CLAUDE_TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT", "600") or "600")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "").strip()
+SHOW_THINKING = os.environ.get("SHOW_THINKING", "true").strip().lower() != "false"
 
 if not TELEGRAM_TOKEN or "BotFather" in TELEGRAM_TOKEN:
     raise SystemExit("还没有配置 Telegram token：请先照 README.md 第 4 步编辑 .env 文件")
@@ -76,45 +78,92 @@ def typing_loop(chat_id: int | str, stop: threading.Event) -> None:
 
 # ------------------------------------------------------------- Claude Code --
 
-def run_claude(text: str, session_id: str | None) -> subprocess.CompletedProcess:
+def run_claude(text: str, session_id: str | None, chat_id: int | str) -> tuple[int, str, bool]:
+    """跑一轮 claude，边生成边把内容发到 Telegram。
+
+    返回 (进程退出码, 错误信息, 是否已经发过正文)。
+    """
     cmd = [
         "claude", "-p", text,
-        "--output-format", "json",
+        "--output-format", "stream-json", "--verbose",
         "--dangerously-skip-permissions",
     ]
+    if CLAUDE_MODEL:
+        cmd += ["--model", CLAUDE_MODEL]
     if PERSONA_FILE.exists():
         persona = PERSONA_FILE.read_text(encoding="utf-8").strip()
         if persona:
             cmd += ["--append-system-prompt", persona]
     if session_id:
         cmd += ["--resume", session_id]
-    return subprocess.run(
-        cmd, capture_output=True, text=True,
-        timeout=CLAUDE_TIMEOUT, cwd=BASE_DIR,
+
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, cwd=BASE_DIR,
     )
+    watchdog = threading.Timer(CLAUDE_TIMEOUT, proc.kill)
+    watchdog.start()
+
+    sent_text = False
+    result_text = ""
+    is_error = False
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+
+            if event.get("type") == "assistant":
+                blocks = (event.get("message") or {}).get("content") or []
+                for block in blocks:
+                    kind = block.get("type")
+                    if kind == "thinking" and SHOW_THINKING:
+                        thought = (block.get("thinking") or "").strip()
+                        if thought:
+                            send_message(chat_id, "💭 " + thought)
+                    elif kind == "text":
+                        piece = (block.get("text") or "").strip()
+                        if piece:
+                            send_message(chat_id, piece)
+                            sent_text = True
+            elif event.get("type") == "result":
+                if event.get("session_id"):
+                    SESSION_FILE.write_text(event["session_id"], encoding="utf-8")
+                result_text = (event.get("result") or "").strip()
+                is_error = bool(event.get("is_error"))
+    finally:
+        watchdog.cancel()
+    proc.wait()
+
+    if proc.returncode != 0:
+        stderr = (proc.stderr.read() or "").strip()
+        return proc.returncode, (stderr or result_text)[-800:], sent_text
+    if is_error:
+        return 1, result_text[-800:] or "claude 返回了错误", sent_text
+    if not sent_text and result_text:
+        send_message(chat_id, result_text)
+        sent_text = True
+    return 0, "", sent_text
 
 
-def ask_claude(text: str) -> str:
+def ask_claude(text: str, chat_id: int | str) -> None:
     session_id = None
     if SESSION_FILE.exists():
         session_id = SESSION_FILE.read_text(encoding="utf-8").strip() or None
 
-    result = run_claude(text, session_id)
-    if result.returncode != 0 and session_id:
+    code, err, sent = run_claude(text, session_id, chat_id)
+    if code != 0 and session_id and not sent:
         # 旧会话可能已失效（比如 Claude Code 升级过），丢弃后重开一个会话再试
         SESSION_FILE.unlink(missing_ok=True)
-        result = run_claude(text, None)
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
-        raise RuntimeError(detail[-800:] or "claude 进程异常退出")
-
-    data = json.loads(result.stdout)
-    if data.get("session_id"):
-        SESSION_FILE.write_text(data["session_id"], encoding="utf-8")
-    reply = (data.get("result") or "").strip()
-    if data.get("is_error"):
-        raise RuntimeError(reply or "claude 返回了错误")
-    return reply or "（这次没有生成文字回复）"
+        code, err, sent = run_claude(text, None, chat_id)
+    if code != 0:
+        raise RuntimeError(err or "claude 进程异常退出")
+    if not sent:
+        send_message(chat_id, "（这次没有生成文字回复）")
 
 
 # ------------------------------------------------------------------- 主逻辑 --
@@ -161,14 +210,14 @@ def handle_update(update: dict) -> None:
     stop = threading.Event()
     threading.Thread(target=typing_loop, args=(chat_id, stop), daemon=True).start()
     try:
-        reply = ask_claude(text)
-    except subprocess.TimeoutExpired:
-        reply = "这条消息想了太久没回上来……可以再发一次试试。"
+        ask_claude(text, chat_id)
     except Exception as exc:  # noqa: BLE001 - 任何错误都要回报给手机端
-        reply = f"出错了：{exc}\n\n如果一直这样，去 VPS 上看看日志（README 常见问题一节）。"
+        send_message(
+            chat_id,
+            f"出错了：{exc}\n\n如果一直这样，去 VPS 上看看日志（README 常见问题一节）。",
+        )
     finally:
         stop.set()
-    send_message(chat_id, reply)
 
 
 def main() -> None:

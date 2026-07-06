@@ -120,6 +120,10 @@ journalctl -u arisu -n 50
 
 **改了人设想生效：** 人设每条消息都会重新读取，改完 `persona.md` 直接生效，不用重启。
 
+**想换模型 / 关掉思考过程：** `nano /root/arisu-chat/.env`，改 `CLAUDE_MODEL`（opus 或 sonnet）或 `SHOW_THINKING`（true 或 false），保存后 `systemctl restart arisu`。
+
+**担心额度不够用？** 订阅额度按时间窗口算，不按条数扣钱。省额度效果从大到小：① 模型换成 sonnet；② 聊完一个话题就 `/new`（长对话越聊越费，新对话最省，长期记忆交给 Ombre-Brain 兜底）；③ 人设别写太长。思考过程的显示与否基本不影响消耗。
+
 **VPS 只有 1GB 内存？** 加 2GB 虚拟内存兜底（复制整段执行一次即可）：
 
 ```bash
