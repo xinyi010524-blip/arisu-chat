@@ -1,0 +1,12 @@
+{
+  "_说明": "这是接入 Ombre-Brain 记忆系统用的（可选）。复制一份改名为 .mcp.json，把下面的网址和密钥换成你自己 Ombre-Brain 部署的地址。不确定怎么填的话，直接把这个文件发给 Claude 问。",
+  "mcpServers": {
+    "ombre-brain": {
+      "type": "http",
+      "url": "https://你的ombre-brain地址/mcp",
+      "headers": {
+        "Authorization": "Bearer 你的密钥"
+      }
+    }
+  }
+}

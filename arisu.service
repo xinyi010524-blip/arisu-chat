@@ -1,0 +1,17 @@
+# systemd 服务文件：让机器人 24 小时后台运行、崩了自动重启
+# 安装方法见 README.md 第 6 步
+[Unit]
+Description=Arisu Telegram bot (Claude Code bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/root/arisu-chat
+ExecStart=/usr/bin/python3 /root/arisu-chat/bot.py
+Restart=always
+RestartSec=5
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=multi-user.target

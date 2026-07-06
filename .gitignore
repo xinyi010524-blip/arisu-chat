@@ -1,0 +1,7 @@
+# 这些文件里有你的私人信息，永远不要上传到 GitHub
+.env
+.mcp.json
+persona.md
+session_id.txt
+owner_chat_id.txt
+__pycache__/
